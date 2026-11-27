@@ -41,6 +41,8 @@ The project also depends on the libraries declared in `platformio.ini`.
 - Cycles the OLED through temperature, humidity, pressure, and time every
   3 seconds.
 - Checks Wi-Fi and MQTT connectivity once per minute.
+- Turns the OLED off at 9:30 PM and back on at 8:00 AM UK local time, even if
+  no MQTT brightness command arrives.
 - Keeps the clock in UK local time: GMT (UTC+0) in winter and BST (UTC+1) in
   summer. The BST transitions follow the UK rule: the last Sunday in March at
   01:00 UTC starts BST, and the last Sunday in October at 01:00 UTC ends it.
@@ -53,4 +55,8 @@ The project also depends on the libraries declared in `platformio.ini`.
   restart, and `/firmware` for the HTTP OTA updater.
 
 MQTT brightness commands are accepted on `cmnd/mcmddevices/brightness` with
-values from `0` to `100`.
+values from `0` to `100`. The device explicitly subscribes to this topic each
+time it connects or reconnects. MQTT reconnect is retried once per minute when
+disconnected; commands sent while offline are not replayed unless the publisher
+retains them. The 9:30 PM–8:00 AM UK local-time display schedule works
+independently of MQTT, using the device's NTP clock.

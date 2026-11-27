@@ -44,9 +44,18 @@ uint8_t _numreadings = 0;
 uint8_t _readingWriteIndex = 0;
 bool _sensorReady = false;
 bool _isBritishSummerTime = false;
+bool _timeSynced = false;
+bool _mqttStatusSent = false;
+bool _httpServerStarted = false;
+
+#define MQTT_COMMAND_HISTORY_SIZE 5
+String _mqttCommandHistory[MQTT_COMMAND_HISTORY_SIZE];
+uint8_t _mqttCommandHistoryNext = 0;
+uint8_t _mqttCommandHistoryCount = 0;
 
 int _brightness = 100;
 bool _isDisplayOn = true;
+bool _nightScheduleActive = false;
 
 SSD1306 _display(0x3c, D2, D3);
 
@@ -74,12 +83,37 @@ void mqttTransmitSensorStat() {
 	mqttPublishStat("studioTPH", __outStr, false);
 }
 
-void mqttTransmitCustomSubscribe() {}
+void mqttTransmitCustomSubscribe() {
+	mqttSubscribe("cmnd/mcmddevices/brightness");
+}
 
 void mqttSendSensorStat()
 {
 	if (!_mqttClient.connected()) { mqttReconnect(); }
 	if (_mqttClient.connected()) { mqttTransmitSensorStat(); }
+}
+
+void applyBrightness(int brightness) {
+	_brightness = brightness;
+	if (_nightScheduleActive || _brightness == 0) {
+		_display.displayOff();
+		_isDisplayOn = false;
+		return;
+	}
+
+	const int __contrastVal = map(_brightness, 0, 100, 0, 255);
+	_display.displayOn();
+	_display.setContrast(__contrastVal);
+	_isDisplayOn = true;
+}
+
+void recordHandledMQTTCommand(const String& topic, const String& payload) {
+	_lastMQTTMessage = topic + " " + payload;
+	_mqttCommandHistory[_mqttCommandHistoryNext] = _lastMQTTMessage;
+	_mqttCommandHistoryNext = (_mqttCommandHistoryNext + 1) % MQTT_COMMAND_HISTORY_SIZE;
+	if (_mqttCommandHistoryCount < MQTT_COMMAND_HISTORY_SIZE) {
+		_mqttCommandHistoryCount++;
+	}
 }
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
@@ -104,16 +138,16 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 	String __incoming = String(topic);
 	__incoming.trim();
 
-	_lastMQTTMessage = __incoming + " " + __payloadString;
-
 	if (__incoming == "cmnd/" + String(_deviceClientName) + "/reset")
 	{
+		recordHandledMQTTCommand(__incoming, __payloadString);
 		ESP.restart();
 	}
 
 
 	if (__incoming == "cmnd/" + String(_deviceClientName) + "/sendstat")
 	{
+		recordHandledMQTTCommand(__incoming, __payloadString);
 		mqttSendInitStat();
 		mqttSendSensorStat();
 
@@ -129,24 +163,8 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 			return;
 		}
 		int __newBrightness = (int)constrain(__parsedBrightness, 0L, 100L);
-		if (__newBrightness == _brightness) { return; }
-
-		_brightness = __newBrightness;
-
-		const int __contrastVal = map(_brightness, 0, 100, 0, 255);
-		DEBUG_PRINT("Display SetContrast: "); DEBUG_PRINTLNDEC(__contrastVal, 0);
-
-		_isDisplayOn = (_brightness > 0);
-		if (_brightness == 0)
-		{
-			_display.displayOff();
-		}
-		else
-		{
-			_display.displayOn();
-			_display.setContrast(__contrastVal);
-		}
-
+		recordHandledMQTTCommand(__incoming, __payloadString);
+		applyBrightness(__newBrightness);
 		return;
 	}
 }
@@ -296,7 +314,7 @@ void drawDHT() {
 		}
 		break;
 	case 3:
-		__outStr = _timeClient.getFormattedTime();
+		__outStr = _timeSynced ? _timeClient.getFormattedTime() : F("Syncing clock");
 		break;
 	default:
 		break;
@@ -342,20 +360,47 @@ bool isBritishSummerTime(time_t utcTime) {
 
 void refreshBritishTime() {
 	_timeClient.setTimeOffset(0);
-	_timeClient.update();
+	if (!_timeSynced) {
+		_timeClient.forceUpdate();
+	}
+	else {
+		_timeClient.update();
+	}
 	const unsigned long __utcEpoch = _timeClient.getEpochTime();
 
 	if (__utcEpoch < 1577836800UL) {
 		_timeClient.setTimeOffset(_isBritishSummerTime ? 3600 : 0);
-		DEBUG_PRINTLN(F("NTP time unavailable; retaining the current UK offset"));
+		DEBUG_PRINTLN(F("NTP time unavailable; clock will retry"));
 		return;
 	}
 
+	_timeSynced = true;
 	_isBritishSummerTime = isBritishSummerTime((time_t)__utcEpoch);
 	const long __offsetSeconds = _isBritishSummerTime ? 3600 : 0;
 	_timeClient.setTimeOffset(__offsetSeconds);
 	_unixTime = __utcEpoch;
 	DEBUG_PRINTLN(_isBritishSummerTime ? F("British Summer Time (UTC+1)") : F("Greenwich Mean Time (UTC+0)"));
+}
+
+void updateNightDisplaySchedule() {
+	const time_t __localTime = (time_t)_timeClient.getEpochTime();
+	if (__localTime < 1577836800UL) { return; }
+
+	const int __hour = hour(__localTime);
+	const int __minute = minute(__localTime);
+	const bool __shouldBeOff = __hour < 8 || __hour > 21 || (__hour == 21 && __minute >= 30);
+	if (__shouldBeOff == _nightScheduleActive) { return; }
+
+	_nightScheduleActive = __shouldBeOff;
+	if (_nightScheduleActive) {
+		applyBrightness(_brightness);
+		DEBUG_PRINTLN(F("Night schedule: display off"));
+	}
+	else {
+		if (_brightness == 0) { _brightness = 100; }
+		applyBrightness(_brightness);
+		DEBUG_PRINTLN(F("Night schedule: display on"));
+	}
 }
 
 bool initializeBmeSensor() {
@@ -368,7 +413,7 @@ bool initializeBmeSensor() {
 	return true;
 }
 
-void updateWeatherData() {
+void updateWeatherData(bool publish = true) {
 	DEBUG_PRINT(F("Free Heap: "));
 	DEBUG_PRINTLN(ESP.getFreeHeap());
 
@@ -403,7 +448,7 @@ void updateWeatherData() {
 	DEBUG_PRINTLN("Number of readings: " + String(_numreadings) + " & new TPH [" +
 		String(__temperature, 1) + "," + String(__pressure, 1) + "," + String(__humidity, 1) + "]");
 
-	mqttSendSensorStat();
+	if (publish) { mqttSendSensorStat(); }
 }
 
 
@@ -412,46 +457,108 @@ void setupHTTPUpdateServer() {
 	DEBUG_PRINTLN("HTTPUpdateServer ready at http://" + String(_deviceClientName) + String(ARDUINO_OTA_URI_SUFFIX));
 }
 
+void startHTTPServer() {
+	if (_httpServerStarted || WiFi.status() != WL_CONNECTED) { return; }
+
+	_httpServer.begin();
+	MDNS.begin(_deviceClientName);
+	MDNS.addService("http", "tcp", 80);
+	_httpServerStarted = true;
+	DEBUG_PRINT(F("Web server listening at http://"));
+	DEBUG_PRINTLN(WiFi.localIP());
+	DEBUG_PRINT(F("MAC address: "));
+	DEBUG_PRINTLN(WiFi.macAddress());
+	DisplayOut("Server started");
+}
+
+String escapeHtml(const String& value) {
+	String escaped;
+	escaped.reserve(value.length());
+	for (unsigned int i = 0; i < value.length(); i++) {
+		switch (value[i]) {
+		case '&': escaped += F("&amp;"); break;
+		case '<': escaped += F("&lt;"); break;
+		case '>': escaped += F("&gt;"); break;
+		case '"': escaped += F("&quot;"); break;
+		case '\'': escaped += F("&#39;"); break;
+		default: escaped += value[i]; break;
+		}
+	}
+	return escaped;
+}
+
 void setupWebServer() {
 	DEBUG_PRINTLN("Handling Web Request...");
 
 	_httpServer.on("/", []() {
-		String _webClientReturnString = "<HTML>";
-		_webClientReturnString.reserve(700);
-		_webClientReturnString += "<HEAD>";
-		_webClientReturnString += "<TITLE>MCMD Arduino</TITLE>";
-		_webClientReturnString += "</HEAD>";
-		_webClientReturnString += "<style>body {font: normal 12px Calibri, Arial;}</style>";
-		_webClientReturnString += "<BODY>";
-
-		_webClientReturnString += "<H1>" + String(_deviceClientName) + " IoT</H1>";
-		_webClientReturnString += "<H2>Temperature:";
+		const bool __mqttConnected = _mqttClient.connected();
+		const bool __wifiConnected = WiFi.status() == WL_CONNECTED;
+		String _webClientReturnString;
+		_webClientReturnString.reserve(2200);
+		_webClientReturnString += F("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+			"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+			"<title>Weather station</title><style>"
+			"*{box-sizing:border-box}body{margin:0;background:#101820;color:#edf2f7;"
+			"font:16px/1.5 Arial,sans-serif}.wrap{max-width:760px;margin:auto;padding:24px 16px}"
+			"header,.card{background:#1b2733;border:1px solid #2d3b49;border-radius:14px;padding:20px}"
+			"header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}"
+			"h1{font-size:1.35rem;margin:0}.sub,.label{color:#aab8c5}.status{display:flex;gap:8px;flex-wrap:wrap}"
+			".pill{border-radius:20px;padding:5px 10px;font-size:.82rem;font-weight:bold}"
+			".up{background:#153d2a;color:#8ef0b0}.down{background:#48252a;color:#ffabb2}"
+			".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:16px 0}"
+			".value{font-size:1.7rem;font-weight:bold;margin-top:8px}.card{padding:16px}"
+			".section{margin-top:20px}.actions{display:flex;gap:10px;flex-wrap:wrap}"
+			"a{color:#8bd5ff;text-decoration:none}.button{display:inline-block;background:#174b68;"
+			"padding:10px 14px;border-radius:8px}.details{overflow-wrap:anywhere;color:#c5d0da}"
+			".details p{margin:8px 0}footer{margin-top:20px;color:#8292a1;font-size:.85rem}"
+			"</style></head><body><main class=\"wrap\"><header><div><h1>");
+		_webClientReturnString += escapeHtml(String(_deviceClientName));
+		_webClientReturnString += F("</h1><div class=\"sub\">Weather station</div></div><div class=\"status\">"
+			"<span class=\"pill ");
+		_webClientReturnString += __wifiConnected ? F("up\">Wi-Fi connected") : F("down\">Wi-Fi disconnected");
+		_webClientReturnString += F("</span><span class=\"pill ");
+		_webClientReturnString += __mqttConnected ? F("up\">MQTT connected") : F("down\">MQTT disconnected");
+		_webClientReturnString += F("</span></div></header><section class=\"grid\">"
+			"<article class=\"card\"><div class=\"label\">Temperature</div><div class=\"value\">");
 		_webClientReturnString += String(CurrentObservation_temp_c, 1);
-		_webClientReturnString += "&deg;C</H2>";
-		_webClientReturnString += "<H2>Humidity: ";
+		_webClientReturnString += F("&deg;C</div></article><article class=\"card\"><div class=\"label\">Humidity</div><div class=\"value\">");
 		_webClientReturnString += getRelHum();
-		_webClientReturnString += "%</H2>";
-		_webClientReturnString += "<H2>Pressure: ";
+		_webClientReturnString += F("%</div></article><article class=\"card\"><div class=\"label\">Pressure</div><div class=\"value\">");
 		_webClientReturnString += getPressure_mb();
-		_webClientReturnString += "mb</H2>";
-		_webClientReturnString += "<H2>Dew Point: ";
+		_webClientReturnString += F(" mb</div></article><article class=\"card\"><div class=\"label\">Dew point</div><div class=\"value\">");
 		_webClientReturnString += String(CurrentObservation_dew_point, 1);
-		_webClientReturnString += "&deg;C</H2>";
+		_webClientReturnString += F("&deg;C</div></article></section><section class=\"card section\"><div class=\"actions\">"
+			"<a class=\"button\" href=\"/sendstat\">Refresh and publish MQTT status</a>"
+			"<a class=\"button\" href=\"/firmware\">Update firmware</a></div></section>"
+			"<section class=\"card section details\"><strong>Device details</strong><p>IP address: ");
+		_webClientReturnString += IpAddress2String(WiFi.localIP());
+		_webClientReturnString += F("</p><p>MAC address: ");
+		_webClientReturnString += WiFi.macAddress();
+		_webClientReturnString += F("</p></section><section class=\"card section details\">"
+			"<strong>Last MQTT message published</strong><p>");
+		_webClientReturnString += _lastPublishedMQTTMessage.length()
+			? escapeHtml(_lastPublishedMQTTMessage)
+			: String(F("None yet"));
+		_webClientReturnString += F("</p><strong>Recent handled MQTT commands</strong>");
+		if (_mqttCommandHistoryCount == 0) {
+			_webClientReturnString += F("<p>None yet</p>");
+		}
+		else {
+			_webClientReturnString += F("<ol>");
+			const uint8_t __firstCommand = (_mqttCommandHistoryNext + MQTT_COMMAND_HISTORY_SIZE - _mqttCommandHistoryCount)
+				% MQTT_COMMAND_HISTORY_SIZE;
+			for (uint8_t __offset = 0; __offset < _mqttCommandHistoryCount; __offset++) {
+				const uint8_t __commandIndex = (__firstCommand + __offset) % MQTT_COMMAND_HISTORY_SIZE;
+				_webClientReturnString += F("<li>");
+				_webClientReturnString += escapeHtml(_mqttCommandHistory[__commandIndex]);
+				_webClientReturnString += F("</li>");
+			}
+			_webClientReturnString += F("</ol>");
+		}
+		_webClientReturnString += F("</section><footer>ESP8266 weather station</footer></main></body></html>");
 
-		_webClientReturnString += "<hr><a href=\"/sendstat\">MQTT, re-read& send status</a><br>";
-
-		_webClientReturnString += "<hr><br>IP Address: " + IpAddress2String(WiFi.localIP());
-		_webClientReturnString += "<br>MAC Address: " + WiFi.macAddress();
-		_webClientReturnString += "<br>Last MQTT message received: " + _lastMQTTMessage;
-
-		_webClientReturnString += "<hr><a href=\"/firmware\">Upgrade Firmware</a><br>";
-
-		_webClientReturnString += "</BODY>";
-		_webClientReturnString += "</HTML>";
-
-		_httpServer.send(200, "text/html", _webClientReturnString);
-
-		});
+		_httpServer.send(200, "text/html; charset=utf-8", _webClientReturnString);
+	});
 
 	_httpServer.on("/sendstat", []() {
 		mqttSendInitStat();
@@ -487,15 +594,13 @@ void setup()
 
 	DisplayOut("Starting...");
 
-	isWiFiConnected();
+	const bool __wifiConnected = isWiFiConnected();
+	if (!__wifiConnected) {
+		DEBUG_PRINTLN(F("Wi-Fi unavailable; web server will start when connection succeeds"));
+	}
 
-	MDNS.begin(_deviceClientName);
-
-
-	setupTimeClient();
-	getTimeUpdate();
-	refreshBritishTime();
-
+	_timeClient.setTimeOffset(0);
+	_timeClient.begin();
 
 	DisplayOut("Init sensor");
 	Wire.begin(D2, D3);
@@ -509,41 +614,27 @@ void setup()
 	setupWebServer();
 	DEBUG_PRINTLN("Update Server config");
 	setupHTTPUpdateServer();
-
-	// Start the server
-	DEBUG_PRINT(F("********** Free Heap: ")); 	DEBUG_PRINTLN(ESP.getFreeHeap());
-	DEBUG_PRINTLN("Server starting");
-	_httpServer.begin();
-
-
-	DEBUG_PRINT(F("********** Free Heap: ")); 	DEBUG_PRINTLN(ESP.getFreeHeap());
-	DEBUG_PRINTLN("ESP WiFi -> OTA Setup");
 	setupOTA();
 
-	MDNS.addService("http", "tcp", 80);
+	if (__wifiConnected) { startHTTPServer(); }
 
-	// Print the IP address
-	DEBUG_PRINTLN(WiFi.localIP());
-	DEBUG_PRINTLN(WiFi.macAddress());
-	DisplayOut("Server started");
-
-	DisplayOut("Attempting MQTT");
 	_mqttClient.setServer(MQTT_SERVER_IP, MQTT_SERVER_PORT);
 	_mqttClient.setCallback(mqttCallback);
-	mqttReconnect();
-	mqttSendInitStat();
 
 	DisplayOut("Do Initial BME Readings");
-	updateWeatherData();
+	updateWeatherData(false);
 
 	DisplayOut("Init Complete");
-	_runClockCheck = millis();
+	_runClockCheck = millis() - UPDATE_CLOCK_INTERVAL_MILLISECS;
+	_runWifiReconnect = millis() - UPDATE_WIFICHECK_INTERVAL_MILLISECS;
 }
 
 void loop()
 {
 	ArduinoOTA.handle();
-	_httpServer.handleClient();
+	if (WiFi.status() == WL_CONNECTED) {
+		_httpServer.handleClient();
+	}
 	_mqttClient.loop();
 
 	const unsigned long __runCurrent = millis();
@@ -556,17 +647,32 @@ void loop()
 	if (__runCurrent - _runWifiReconnect >= UPDATE_WIFICHECK_INTERVAL_MILLISECS)
 	{
 		_runWifiReconnect = __runCurrent;
-		isWiFiConnected();
+		const bool __wifiConnected = isWiFiConnected();
+		if (__wifiConnected) { startHTTPServer(); }
 
-		if (!_mqttClient.connected()) { mqttReconnect(); }
+		if (!__wifiConnected) {
+			_mqttStatusSent = false;
+		}
+		else if (!_mqttClient.connected()) {
+			_mqttStatusSent = false;
+			mqttReconnect();
+		}
+
+		if (_mqttClient.connected() && !_mqttStatusSent) {
+			mqttSendInitStat();
+			mqttSendSensorStat();
+			_mqttStatusSent = true;
+		}
 
 	}
 
 	if (__runCurrent - _runClockCheck >= UPDATE_CLOCK_INTERVAL_MILLISECS)
 	{
 		_runClockCheck = __runCurrent;
-		refreshBritishTime();
+		if (WiFi.status() == WL_CONNECTED) { refreshBritishTime(); }
 	}
+
+	updateNightDisplaySchedule();
 
 	if (__runCurrent - _runDisplaySwitch >= UPDATE_DISPLAY_INTERVAL_MILLISECS)
 	{
